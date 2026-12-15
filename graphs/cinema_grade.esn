@@ -1,0 +1,57 @@
+//! Post-TAA AAA Cinema Finishing Subgraph (`world_render_3A@1`):
+//!   36-Tap Foreground-Safe Golden-Angle Optical Bokeh DOF
+//!   + Capped-Res Wide Bloom + Anti-Ringing FidelityFX RCAS + BlackSpace/Crimson-Desert Filmic Grade!
+use "image.entpkg";
+use "rt_cinema.entpkg";
+use "../kernels/";
+
+input hdr: Image;
+input sky: Rows<WrSkyState>;
+input focus: Rows<WrFocus>;
+
+param dof_on: Int = 1;
+param bloom_threshold: Float = 1.15;
+param bloom_gain: Float = 0.44;
+param bloom_sigma: Float = 4.2;
+param bloom_amount: Float = 0.13;
+param sharpen: Float = 0.34;
+param encode_srgb: Int = 1;
+param grain: Float = 0.0045;
+param far: Float = 4096.0;
+
+node dof: world_render_3a.dof_blur@1 {
+    hdr <- hdr;
+    focus <- focus;
+    dof_on = dof_on;
+    far = far;
+    domain = size(hdr);
+}
+
+node bright: rt_cinema.bright_pass@1 {
+    source <- dof.result;
+    threshold = bloom_threshold;
+    gain = bloom_gain;
+    far = far;
+    domain = max(min(ceil(size(source) * 0.25), vec2(320, 180)), vec2(1, 1));
+}
+
+node bloom: graph "image.entpkg/graphs/blur.esn" {
+    source <- bright.result;
+    sigma = bloom_sigma;
+}
+
+node grade: world_render_3a.filmic_grade@1 {
+    dof_hdr <- dof.result;
+    bloom <- bloom.result;
+    sky <- sky;
+    focus <- focus;
+    bloom_amount = bloom_amount;
+    sharpen = sharpen;
+    encode_srgb = encode_srgb;
+    grain = grain;
+    far = far;
+    domain = size(dof_hdr);
+}
+
+output dof_hdr <- dof.result;
+output result <- grade.result;

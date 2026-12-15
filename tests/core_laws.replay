@@ -1,0 +1,24 @@
+scene core_laws.esn
+window 240 135
+
+# Daylight full stack: clouds + froxel fog + RT bounce + SSGI + Snell/SSR water + PBR + SSSSS/TAA/DOF/RCAS/BlackSpace
+frame 0
+frame 0.03
+expect bounce.result[0].x > 0.01
+expect bounce.result[0].y > 0.01
+expect finish.result[120, 20].z > 0.25
+expect finish.result[40, 110].z > 0.05
+expect finish.result[120, 110].x > 0.05
+expect finish.result[200, 110].y > 0.05
+
+# Odd non-multiple-of-4 live resize safety (quarter-res clouds, SSGI & bloom domains)
+window 243 137
+frame 0.06
+expect finish.result[120, 20].z > 0.25
+
+# Nocturnal Purkinje tone shift & starry night sky
+param hour 23.0
+frame 0.09
+frame 0.12
+expect finish.result[120, 20].x < 0.25
+expect finish.result[120, 20].z < 0.45

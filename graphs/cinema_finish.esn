@@ -1,0 +1,86 @@
+//! Complete One-Node 3A Post-Processing Pipeline (`world_render_3A@1`):
+//!   2-Pass Jimenez Skin SSSSS -> Dynamic-Motion Halton TAA (DLSS-5-tuned)
+//!   -> 36-Tap Foreground-Safe Optical Bokeh DOF -> Capped Wide Bloom
+//!   -> Anti-Ringing FidelityFX RCAS -> BlackSpace/Crimson-Desert Filmic Grade + sRGB!
+use "geometry.entpkg";
+use "image.entpkg";
+use "rt_cinema.entpkg";
+use "../kernels/";
+
+input hdr: Grid<Vec4 as f16>;
+input aux_sss: Grid<Vec4 as f16>;
+input motion: Grid<Vec4 as f16>;
+input lens: Rows<Lens>;
+input prev_lens: Rows<Lens>;
+input temporal: Rows<RtTaaState>;
+input sky: Rows<WrSkyState>;
+input focus: Rows<WrFocus>;
+
+param near: Float = 0.18;
+param far: Float = 4096.0;
+param sss_width_mm: Float = 5.5;
+param sss_strength: Float = 0.56;
+param alpha_still: Float = 0.075;
+param alpha_moving: Float = 0.32;
+param gamma_still: Float = 2.25;
+param gamma_moving: Float = 0.96;
+param dof_on: Int = 1;
+param bloom_threshold: Float = 1.15;
+param bloom_gain: Float = 0.44;
+param bloom_sigma: Float = 4.2;
+param bloom_amount: Float = 0.13;
+param sharpen: Float = 0.34;
+param encode_srgb: Int = 1;
+param grain: Float = 0.0045;
+
+node sssss: graph "rt_cinema.entpkg/graphs/sssss.esn" {
+    hdr <- hdr;
+    aux <- aux_sss;
+    lens <- lens;
+    sss_width_mm = sss_width_mm;
+    strength = sss_strength;
+    max_px = 6.0;
+    depth_sigma = 0.018;
+}
+
+node taa_hist0: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(4, 4);
+    compute { return vec4(0.0, 0.0, 0.0, 4096.0); }
+}
+
+node taa: rt_cinema.taa_resolve_dynamic@1 {
+    current <- sssss.result;
+    history <~ taa.result from taa_hist0.result;
+    motion <- motion;
+    lens_cur <- lens;
+    lens_prev <- prev_lens;
+    state <- temporal;
+    near = near;
+    far = far;
+    alpha_still = alpha_still;
+    alpha_moving = alpha_moving;
+    gamma_still = gamma_still;
+    gamma_moving = gamma_moving;
+    domain = size(current);
+}
+
+node finish: graph "cinema_grade.esn" {
+    hdr <- taa.result;
+    sky <- sky;
+    focus <- focus;
+    dof_on = dof_on;
+    bloom_threshold = bloom_threshold;
+    bloom_gain = bloom_gain;
+    bloom_sigma = bloom_sigma;
+    bloom_amount = bloom_amount;
+    sharpen = sharpen;
+    encode_srgb = encode_srgb;
+    grain = grain;
+    far = far;
+}
+
+output taa_hdr <- taa.result;
+output dof_hdr <- finish.dof_hdr;
+output result <- finish.result;

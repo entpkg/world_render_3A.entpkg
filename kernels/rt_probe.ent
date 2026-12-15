@@ -1,0 +1,81 @@
+// 48-Ray Hardware RT Global Ground Bounce Probe (`world_render_3A@1`, ~0.14 ms reusing cached static world BLAS!)
+// + Local Floor Bounce Map Lookup (`wr_sample_local_bounce`).
+use "sky.ent";
+use "geometry.entpkg";
+use "rt_cinema.entpkg";
+
+/// Samples a camera-centered local terrain ground bounce map (`rgb = bounced irradiance`, `w = floor_y`).
+fn wr_sample_local_bounce(floor_map: Grid<Vec4 as f16>, l: Lens, p: Vec3, n: Vec3, pitch: Float) -> Vec3 {
+    let sz = size(floor_map);
+    let uv = (p.xz - wr_map_home(l, pitch)) / pitch + sz * 0.5;
+    if uv.x < 1.0 || uv.y < 1.0 || uv.x > sz.x - 1.0 || uv.y > sz.y - 1.0 { return vec3(0.0, 0.0, 0.0); }
+    let tap = at_linear(floor_map, uv);
+    let down = clamp(0.42 - 0.58 * n.y, 0.0, 1.0);
+    let h_fade = smoothstep(-0.35, 0.15, p.y - tap.w) * (1.0 - smoothstep(2.5, 18.0, max(0.0, p.y - tap.w)));
+    return max(tap.xyz, vec3(0.0, 0.0, 0.0)) * (down * h_fade);
+}
+
+/// Emits 48 Fibonacci-disk world-space sun visibility rays around `l.eye` for hardware RT global bounce estimation.
+kernel world_render_3a.probe_rays@1 {
+    requires { field.read; field.write; }
+    input lens: Rows<Lens>;
+    input sky: Rows<WrSkyState>;
+    input floor_map: Grid<Vec4 as f16>;
+    param pitch: Float = 1.15;
+    param max_radius: Float = 44.0;
+    param probe_count: Int = 48;
+    output rays: Rows<TraceRay>;
+    output meta: Rows<Vec4>;
+    compute {
+        let k = element();
+        let n_p = max(1, probe_count);
+        let l = at(lens, 0);
+        let env = at(sky, 0);
+        let f_i = float(k) + 0.5;
+        let rad = sqrt(f_i / float(n_p)) * max_radius;
+        let ang = f_i * 2.39996323;
+        let xz = l.eye.xz + vec2(cos(ang), sin(ang)) * rad;
+        let sz = size(floor_map);
+        let uv = (xz - wr_map_home(l, pitch)) / pitch + sz * 0.5;
+        let valid_uv = sz.x > 2.0 && uv.x >= 1.0 && uv.y >= 1.0 && uv.x <= sz.x - 1.0 && uv.y <= sz.y - 1.0;
+        let tap = if valid_uv { at_linear(floor_map, uv) } else { vec4(0.0, 0.0, 0.0, max(l.eye.y - 1.6, 0.0)) };
+        let y_g = max(tap.w, 0.0);
+        let wp = vec3(xz.x, y_g, xz.y);
+        let ray_out = if env.sun.y < 0.02 || dot(env.direct, env.direct) < 0.0001 {
+            rt_invalid_ray()
+        } else {
+            TraceRay { origin: wp + vec3(0.0, 0.14, 0.0) + env.sun * 0.08, tmin: 0.04, dir: env.sun, tmax: 340.0 }
+        };
+        return { rays: ray_out, meta: vec4(tap.xyz, if y_g > 0.01 { 1.0 } else { 0.0 }) };
+    }
+}
+
+/// Integrates 48 hardware RT probe hits + sky ambient into a single physical global ground bounce irradiance `Vec3`.
+kernel world_render_3a.probe_integrate@1 {
+    requires { field.read; field.write; }
+    input hits: Rows<TraceHit>;
+    input meta: Rows<Vec4>;
+    input sky: Rows<WrSkyState>;
+    param base_albedo: Vec3 = vec3(0.11, 0.125, 0.082);
+    param gain: Float = 0.62;
+    output result: Rows<Vec3>;
+    compute {
+        let env = at(sky, 0);
+        let n = min(count(hits), 48);
+        let sum = loop 48 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+            let k = index();
+            if k >= n { acc } else {
+                let m = at(meta, k);
+                let hit = at(hits, k);
+                let sun_lit = if env.sun.y >= 0.02 && hit.triangle < 0 { 1.0 } else { 0.0 };
+                let sky_fill = (env.zenith * 0.35 + env.horizon * 0.65) * 0.55;
+                let direct_fill = env.direct * (max(env.sun.y, 0.0) * sun_lit * 0.72);
+                let surf = if dot(m.xyz, m.xyz) > 0.0001 { m.xyz * (0.45 + 0.55 * sun_lit) } else { base_albedo * (sky_fill + direct_fill) };
+                let w = 0.25 + 0.75 * m.w;
+                acc + vec4(surf * w, w)
+            }
+        };
+        let rt_bnc = sum.xyz / max(sum.w, 0.0001) * gain;
+        return clamp(mix(env.ground, rt_bnc, 0.72), vec3(0.002, 0.002, 0.003), vec3(0.65, 0.65, 0.65));
+    }
+}

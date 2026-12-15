@@ -1,0 +1,288 @@
+// Unified Energy-Conserving Linear PBR BRDF Core (`world_render_3A@1`):
+//   - Terrain/Rock high-contrast direct BRDF with wet clearcoat (`wr_world_direct`)
+//   - Character PBR with dermal wrap-SSS, velvet sheen, pinpoint cornea/wet clearcoat (`wr_direct_light`)
+//   - Sky + Ground + Local Bounce + SSGI Hemisphere Environment IBL (`wr_env_ibl`)
+//   - Soft-Sphere-Occluded Point Light (`wr_point_light`)
+//   - Dual-Scattering Canopy Foliage & Meadow Grass BRDFs (`wr_foliage_shade`, `wr_grass_shade`)
+//   - Silky Marschner / Kajiya-Kay Dual-Specular Hair BRDF (`wr_hair_shade`)
+use "sky.ent";
+use "rt_cinema.entpkg";
+
+fn wr_fresnel(cos_t: Float, f0: Vec3) -> Vec3 {
+    let x = clamp(1.0 - cos_t, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3(1.0, 1.0, 1.0) - f0) * (x2 * x2 * x);
+}
+
+fn wr_d_ggx(ndh: Float, rough: Float) -> Float {
+    let a = max(rough * rough, 0.004);
+    let a2 = a * a;
+    let d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 0.00001);
+}
+
+fn wr_g_smith(ndv: Float, ndl: Float, rough: Float) -> Float {
+    let r = rough + 1.0;
+    let k = (r * r) * 0.125;
+    let gv = ndv / max(ndv * (1.0 - k) + k, 0.0001);
+    let gl = ndl / max(ndl * (1.0 - k) + k, 0.0001);
+    return gv * gl;
+}
+
+/// High-contrast sunlit terrain, soil, rock & boulder direct BRDF with optional wet film clearcoat.
+fn wr_world_direct(
+    albedo: Vec3, rough: Float, wet_coat: Float, n: Vec3, v: Vec3, l: Vec3, radiance: Vec3
+) -> Vec3 {
+    let ndl = max(dot(n, l), 0.0);
+    if ndl <= 0.0 { return vec3(0.0, 0.0, 0.0); }
+    let ndv = max(dot(n, v), 0.001);
+    let h = normalize(v + l + n * 0.0001);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
+    let f0 = vec3(0.04, 0.04, 0.04);
+    let F = wr_fresnel(vdh, f0);
+    let D = wr_d_ggx(ndh, max(rough, 0.10));
+    let G = wr_g_smith(ndv, ndl, max(rough, 0.10));
+    let spec = min((D * G) / max(4.0 * ndv * ndl, 0.001) * F * (0.34 * ndl), vec3(3.0, 3.0, 3.0));
+    let ct = if wet_coat > 0.001 {
+        let Dc = wr_d_ggx(ndh, 0.10);
+        let Fc = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
+        vec3(1.0, 1.0, 1.0) * (wet_coat * min(3.0, Dc * 0.08) * Fc * ndl)
+    } else { vec3(0.0, 0.0, 0.0) };
+    return (albedo * ndl + spec + ct) * radiance;
+}
+
+/// Direct GGX Cook-Torrance + microfiber velvet sheen + pinpoint clearcoat + dermal wrap SSS.
+fn wr_direct_light(
+    albedo: Vec3, rough: Float, metallic: Float, sheen: Float, coat: Float, sss: Float,
+    n: Vec3, v: Vec3, l: Vec3, radiance: Vec3
+) -> Vec3 {
+    let ndv = max(dot(n, v), 0.001);
+    let ndl_raw = dot(n, l);
+    let ndl = max(ndl_raw, 0.0);
+    if ndl <= 0.0 && sss <= 0.001 { return vec3(0.0, 0.0, 0.0); }
+
+    let h = normalize(v + l + n * 0.0001);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
+    let f0 = mix(vec3(0.04, 0.04, 0.04), albedo, metallic);
+    let F = wr_fresnel(vdh, f0);
+    let D = wr_d_ggx(ndh, rough);
+    let G = wr_g_smith(ndv, max(ndl, 0.001), rough);
+    let spec = (D * G) / max(4.0 * ndv * max(ndl, 0.001), 0.001) * F * (0.42 * ndl);
+
+    let kd = (vec3(1.0, 1.0, 1.0) - F) * (1.0 - metallic);
+    let wrap = if sss > 0.01 {
+        let wr = vec3(
+            clamp((ndl_raw + 0.36) / 1.36, 0.0, 1.0),
+            clamp((ndl_raw + 0.22) / 1.22, 0.0, 1.0),
+            clamp((ndl_raw + 0.14) / 1.14, 0.0, 1.0)
+        );
+        mix(vec3(ndl, ndl, ndl), wr, sss)
+    } else {
+        vec3(ndl, ndl, ndl)
+    };
+    let diff_gain = mix(0.62, 0.38, sss);
+    let diff = kd * albedo * (diff_gain * wrap);
+
+    let sh_lobe = if sheen > 0.001 {
+        let inv_nh = max(0.0, 1.0 - ndh * ndh);
+        vec3(0.86, 0.88, 0.94) * (sheen * 0.12 * pow(inv_nh, 1.8) * (0.20 + 0.80 * ndl))
+    } else { vec3(0.0, 0.0, 0.0) };
+
+    let ct_lobe = if coat > 0.001 && ndl > 0.0 {
+        let D_c = wr_d_ggx(ndh, 0.036);
+        let F_c = 0.028 + 0.972 * pow(1.0 - vdh, 5.0);
+        vec3(1.0, 1.0, 1.0) * (coat * min(2.4, D_c * 0.055) * F_c * ndl)
+    } else { vec3(0.0, 0.0, 0.0) };
+
+    return (diff + min(spec, vec3(6.0, 6.0, 6.0)) + sh_lobe + ct_lobe) * radiance;
+}
+
+/// Anchored Sky Hemisphere + Ground Bounce + Local Bounce + SSGI Environment IBL.
+fn wr_env_ibl(
+    env: WrSkyState, albedo: Vec3, rough: Float, metallic: Float, sheen: Float, coat: Float,
+    n: Vec3, v: Vec3, ao: Float, local_bounce: Vec3, ssgi_irr: Vec3
+) -> Vec3 {
+    let ndv = clamp(dot(n, v), 0.001, 1.0);
+    let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let upper = mix(env.fog_color * 1.10, env.horizon * 0.66, 0.20 + 0.28 * env.cover);
+    let lower = env.fog_color * vec3(0.34, 0.26, 0.19) + env.ground * 0.96 + local_bounce * 0.88;
+    let amb_irrad = mix(lower, upper, up) * ao + ssgi_irr * (0.55 + 0.45 * ao);
+
+    let f0 = mix(vec3(0.04, 0.04, 0.04), albedo, metallic);
+    let f_env = f0 + (max(vec3(1.0 - rough, 1.0 - rough, 1.0 - rough), f0) - f0) * pow(1.0 - ndv, 4.5);
+    let kd = (vec3(1.0, 1.0, 1.0) - f_env) * (1.0 - metallic);
+    let diff = kd * albedo * amb_irrad;
+
+    let r = reflect(-v, n);
+    let r_up = smoothstep(-0.22, 0.52, r.y);
+    let ref_sky = mix(lower, mix(env.horizon * 0.92, env.zenith * 1.15, clamp(r.y, 0.0, 1.0)), r_up);
+    let spec_vis = mix(ao, 1.0, 0.25 * (1.0 - rough));
+    let spec = f_env * ref_sky * ((1.0 - 0.55 * rough) * spec_vis);
+
+    let rim = if sheen > 0.001 {
+        let grazing = pow(1.0 - ndv, 3.6);
+        mix(env.horizon, vec3(0.76, 0.86, 0.98), 0.30) * (sheen * 0.065 * grazing * ao)
+    } else { vec3(0.0, 0.0, 0.0) };
+
+    let ct = if coat > 0.001 {
+        let fc = 0.024 + 0.22 * pow(1.0 - ndv, 5.0);
+        ref_sky * (coat * fc * (0.28 + 0.42 * r_up) * ao)
+    } else { vec3(0.0, 0.0, 0.0) };
+
+    return diff + spec + rim + ct;
+}
+
+/// Evaluates a local point light (hip lantern, torch) with smooth inverse-square falloff and optional soft blocker sphere.
+fn wr_point_light(
+    lp: WrPointLight, wp: Vec3, n: Vec3, v: Vec3,
+    albedo: Vec3, rough: Float, metallic: Float, sheen: Float, coat: Float, sss: Float
+) -> Vec3 {
+    if lp.strength <= 0.001 || lp.reach <= 0.01 { return vec3(0.0, 0.0, 0.0); }
+    let to_l = lp.centre - wp;
+    let d2 = dot(to_l, to_l);
+    let max_d = lp.reach;
+    if d2 >= max_d * max_d { return vec3(0.0, 0.0, 0.0); }
+    let d = sqrt(max(d2, 0.0001));
+    let l = to_l / d;
+    let win = pow(clamp(1.0 - d / max_d, 0.0, 1.0), 2.0);
+    let atten = win / (d2 + lp.radius * lp.radius);
+
+    let oc = lp.blocker.xyz - wp;
+    let proj = clamp(dot(oc, l), 0.0, d);
+    let perp2 = dot(oc - l * proj, oc - l * proj);
+    let r_b = lp.blocker.w;
+    let occ = if proj > 0.04 && proj < d - 0.04 && r_b > 0.01 {
+        smoothstep(r_b * 0.65, r_b * 1.45, sqrt(max(perp2, 0.0)))
+    } else { 1.0 };
+
+    return wr_direct_light(albedo, rough, metallic, sheen, coat, sss, n, v, l, lp.power * (atten * occ));
+}
+
+/// Dual-scattering sunlit canopy leaf & conifer spray PBR with backlit chlorophyll transmittance and waxy cuticle.
+fn wr_foliage_shade(
+    env: WrSkyState, albedo: Vec3, rough: Float, n: Vec3, v: Vec3,
+    sun_vis: Float, ao: Float, thin: Float, local_bounce: Vec3, ssgi_irr: Vec3, lp: WrPointLight, wp: Vec3
+) -> Vec3 {
+    let dir = -v;
+    let nv = dot(n, v);
+    let side = nv / sqrt(nv * nv + 0.047);
+    let nl = dot(n, env.sun);
+    let up = clamp(0.5 + 0.5 * n.y * side, 0.0, 1.0);
+    let access = clamp(ao, 0.0, 1.0);
+    let t_val = clamp(thin, 0.0, 1.0);
+    let upper = mix(env.fog_color * 1.24, env.horizon * 0.74, 0.22 + 0.30 * env.cover);
+    let lower = env.ground * 0.78 + local_bounce * 0.85 + upper * vec3(0.38, 0.32, 0.22);
+    let sky = mix(lower, upper, up);
+    let bounce = mix(upper, lower, up);
+
+    let depth = 1.06 - t_val + 0.58 * (1.0 - access);
+    let filter0 = vec3(1.36, 1.18, 0.76) * vec3(exp(-0.41 * depth), exp(-0.19 * depth), exp(-1.45 * depth));
+    let tint = albedo * filter0;
+    let enclosed = (1.0 - access) * t_val;
+    let bounced = bounce * mix(vec3(1.0, 1.0, 1.0), vec3(0.71, 0.96, 0.42), enclosed);
+    let ambient = (albedo * sky + tint * bounced * (0.12 + 0.65 * t_val)) * (access * (1.30 - 0.30 * access)) + albedo * ssgi_irr * 0.30;
+
+    let incidence = sqrt(nl * nl + 0.055);
+    let front = 0.5 * (incidence + side * nl);
+    let back = 0.5 * (incidence - side * nl);
+    let along = max(0.0, dot(dir, env.sun));
+    let forward = along * along * along * along;
+    let key = (0.099 + 0.91 * front) * (0.64 + 0.36 * access);
+    let through = t_val * (0.09 + back * (0.56 + 0.74 * forward) + 0.34 * forward);
+    let half_v = rt_safe_norm(env.sun + v, n);
+    let nh = abs(dot(n, half_v));
+    let gloss = 1.0 - rough;
+    let wax = (0.006 + 0.017 * gloss) * pow(nh, 13.0 + 29.0 * gloss) * front;
+    let skim = (1.0 - abs(clamp(nl, -1.0, 1.0))) * t_val * access;
+    let rim = skim * (0.42 + 0.58 * access) * smoothstep(0.967, 0.994, along) * pow(min(along, 1.0), 78.0);
+    let wrap = skim * forward * smoothstep(0.75, 0.98, along) * (1.0 - 0.78 * env.cover);
+    let direct = albedo * key + tint * (through + rim * 2.7 + wrap * vec3(1.28, 0.86, 0.36)) + vec3(wax, wax, wax);
+    let lamp = wr_point_light(lp, wp, n, v, albedo, rough, 0.0, 0.08, 0.0, 0.0);
+    return ambient + direct * (env.direct * (1.12 * sun_vis)) + lamp;
+}
+
+/// Micro-faceted sunlit alpine meadow grass, reeds & wildflower BRDF.
+fn wr_grass_shade(
+    env: WrSkyState, albedo: Vec3, n: Vec3, v: Vec3,
+    sun_vis: Float, ao: Float, thin: Float, local_bounce: Vec3, ssgi_irr: Vec3, lp: WrPointLight, wp: Vec3
+) -> Vec3 {
+    let dir = -v;
+    let access = clamp(ao, 0.0, 1.0);
+    let t_val = clamp(thin, 0.0, 1.0);
+    let sky = mix(env.fog_color * 1.14, env.horizon * 0.72, 0.18 + 0.25 * env.cover);
+    let up = clamp(0.5 + 0.5 * n.y, 0.0, 1.0);
+    let ground = env.ground * 0.70 + local_bounce * 0.80 + sky * vec3(0.24, 0.21, 0.14);
+    let ambient = mix(ground, sky, up) * access + ssgi_irr * 0.25;
+    let mean = mix(dot(n, env.sun), env.sun.y, 0.31);
+    let width = 0.122 * (1.0 - env.sun.y * env.sun.y) + 0.027;
+    let incidence = sqrt(mean * mean + width);
+    let front = (incidence + mean) * 0.5;
+    let back = (incidence - mean) * 0.5;
+    let exposed = 0.46 + 0.62 * access;
+    let along = clamp(dot(dir, env.sun), 0.0, 1.0);
+    let forward = along * along * along * along;
+    let filter0 = mix(vec3(0.74, 0.88, 0.26), vec3(1.38, 1.16, 0.56), access);
+    let scatter = t_val * (0.14 + 0.46 * back + forward * (0.40 + 0.72 * forward * forward * access));
+    let key = albedo * (front * exposed + filter0 * scatter);
+    let lamp = wr_point_light(lp, wp, n, v, albedo, 0.78, 0.0, 0.08, 0.0, 0.0);
+    return albedo * ambient + key * (env.direct * (1.16 * sun_vis)) + lamp;
+}
+
+/// Shifted-tangent Kajiya-Kay anisotropic cuticle highlight lobe.
+fn wr_hair_kk_lobe(t: Vec3, n: Vec3, h: Vec3, shift: Float, power: Float) -> Float {
+    let ts = normalize(t + n * shift);
+    let th = dot(ts, h);
+    return pow(max(0.0, 1.0 - th * th), power);
+}
+
+/// Physical Marschner / Kajiya-Kay dual-specular silky hair BRDF (primary cuticle + secondary melanin tint, zero plastic glare).
+fn wr_hair_shade(
+    env: WrSkyState, pigment: Vec3, trans_tint: Vec3, spec_tint: Vec3, rough: Float,
+    tan: Vec3, n: Vec3, v: Vec3, sun_vis: Float, ao: Float, local_bounce: Vec3, lp: WrPointLight, wp: Vec3
+) -> Vec3 {
+    let l = env.sun;
+    let h = normalize(v + l + n * 0.0001);
+    let wrap = clamp(dot(n, l) * 0.60 + 0.40, 0.0, 1.0);
+    let r_lobe = wr_hair_kk_lobe(tan, n, h, 0.075, mix(145.0, 58.0, rough));
+    let tt_lobe = wr_hair_kk_lobe(tan, n, h, -0.145, 22.0);
+    let fwd_tt = pow(max(0.0, dot(-v, l)), 3.5) * (1.0 - abs(dot(tan, l)));
+
+    let direct_rad = env.direct * sun_vis;
+    let diff = pigment * (0.28 * wrap + 0.32 * fwd_tt) * direct_rad;
+    let spec = (spec_tint * (0.032 * r_lobe) + trans_tint * (0.060 * tt_lobe)) * (0.18 + 0.82 * wrap) * direct_rad;
+
+    let sky_dir = vec3(0.0, 1.0, 0.0);
+    let h_sky = normalize(v + sky_dir);
+    let sky_spec = wr_hair_kk_lobe(tan, n, h_sky, 0.055, 44.0);
+    let sky_hemi = mix(env.fog_color * 0.82, env.zenith * 1.05, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+    let rim = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 3.4);
+    let ibl = (pigment * (sky_hemi + env.ground * 0.85 + local_bounce * 0.85) * 1.05
+        + spec_tint * sky_hemi * (0.024 * sky_spec + 0.016 * rim)) * ao;
+
+    let lamp = if lp.strength > 0.001 && lp.reach > 0.01 {
+        let to_l = lp.centre - wp;
+        let d2 = dot(to_l, to_l);
+        if d2 < lp.reach * lp.reach {
+            let d = sqrt(max(d2, 0.0001));
+            let ld = to_l / d;
+            let oc = lp.blocker.xyz - wp;
+            let proj = clamp(dot(oc, ld), 0.0, d);
+            let perp2 = dot(oc - ld * proj, oc - ld * proj);
+            let r_b = lp.blocker.w;
+            let occ = if proj > 0.04 && proj < d - 0.04 && r_b > 0.01 {
+                smoothstep(r_b * 0.65, r_b * 1.45, sqrt(max(perp2, 0.0)))
+            } else { 1.0 };
+            let ndl_l = dot(n, ld);
+            let face_w = smoothstep(-0.32, 0.35, ndl_l);
+            let att = pow(clamp(1.0 - d / lp.reach, 0.0, 1.0), 2.0) / (d2 + lp.radius * lp.radius);
+            let hl = normalize(v + ld);
+            let lr = wr_hair_kk_lobe(tan, n, hl, 0.075, 42.0) * face_w;
+            let lw = clamp(ndl_l * 0.75 + 0.25, 0.0, 1.0) * face_w;
+            (pigment * (0.45 * lw) + spec_tint * (0.10 * lr) + trans_tint * (0.09 * lw)) * (lp.power * (att * occ))
+        } else { vec3(0.0, 0.0, 0.0) }
+    } else { vec3(0.0, 0.0, 0.0) };
+
+    return (diff + spec) * (0.35 + 0.65 * ao) + ibl + lamp;
+}

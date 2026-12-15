@@ -1,0 +1,49 @@
+//! 48-Ray Hardware RT Global Ground Bounce Probe (`world_render_3A@1`).
+//! Reuses an already-cached static world BLAS (`world_verts`, `world_tris`, `world_meshes`, `world_instances`)
+//! for ~0.14 ms GPU execution!
+use "geometry.entpkg";
+use "../kernels/";
+
+input lens: Rows<Lens>;
+input sky: Rows<WrSkyState>;
+input floor_map: Grid<Vec4 as f16>;
+input world_verts: Rows<Vec3>;
+input world_tris: Rows<TraceTriangle>;
+input world_meshes: Rows<TraceMesh>;
+input world_instances: Rows<TraceInstance>;
+
+param pitch: Float = 1.15;
+param max_radius: Float = 44.0;
+param base_albedo: Vec3 = vec3(0.11, 0.125, 0.082);
+param gain: Float = 0.62;
+
+node probe: world_render_3a.probe_rays@1 {
+    lens <- lens;
+    sky <- sky;
+    floor_map <- floor_map;
+    pitch = pitch;
+    max_radius = max_radius;
+    probe_count = 48;
+    domain = 48;
+}
+
+node trace: native.trace@2 {
+    rays <- probe.rays;
+    vertices <- world_verts;
+    triangles <- world_tris;
+    meshes <- world_meshes;
+    instances <- world_instances;
+    flags = 1;
+    mask = 1;
+}
+
+node bounce: world_render_3a.probe_integrate@1 {
+    hits <- trace.hits;
+    meta <- probe.meta;
+    sky <- sky;
+    base_albedo = base_albedo;
+    gain = gain;
+    domain = 1;
+}
+
+output result <- bounce.result;

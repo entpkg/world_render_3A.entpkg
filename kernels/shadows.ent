@@ -1,0 +1,175 @@
+// Hybrid Hardware RT + Virtual-Cascade Shadow Primitives (`world_render_3A@1`):
+//   - Far-plane-safe `wr_safe_dist` preventing depth > 1.0 distance blowup & integer noise overflow
+//   - Texel-snapped orthographic shadow views (`WrShadowView`, `wr_make_ortho_view`, `wr_make_hero_view`)
+//   - 8-tap rotated Vogel PCF hero shadow map lookup (`wr_hero_shadow_pcf`)
+//   - 4-tap alpha-cutout cascade shadow beam lookup (`wr_shadow_map_beam`)
+//   - Blue-noise jittered soft sun-disk ray direction (`wr_sun_disk_dir`)
+//   - Zero-stall RT mesh descriptor & generic ortho shadow projection kernels
+use "geometry.entpkg";
+use "raster.entpkg";
+use "random.entpkg";
+
+struct WrShadowView {
+    origin: Vec3;
+    right: Vec3;
+    up: Vec3;
+    sun: Vec3;
+    radius: Float;
+    near_z: Float;
+    far_z: Float;
+    active: Int;
+}
+
+/// Clamped world ray distance from rasterized depth buffer (prevents `depth > 1.0` grazing ridge blowups!).
+fn wr_safe_dist(l: Lens, dir: Vec3, depth: Float, near: Float, far: Float) -> Float {
+    return clamp(lens_distance(l, dir, clamp(depth, 0.0, 1.0), near, far), near, far);
+}
+
+/// Temporally rotated soft sun-disk ray direction (`angular_radius ~ 0.011` rad -> realistic soft solar penumbrae).
+fn wr_sun_disk_dir(sun: Vec3, px: Vec2, frame: Int, angular_radius: Float) -> Vec3 {
+    let f = float(frame % 64);
+    let r1 = fract(sin(dot(px + vec2(f * 1.73, f * 2.41), vec2(12.9898, 78.233))) * 43758.5453);
+    let r2 = fract(sin(dot(px + vec2(f * 3.17, f * 1.19), vec2(39.346, 11.135))) * 43758.5453);
+    let up0 = if abs(sun.y) > 0.95 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) };
+    let u = normalize(cross(up0, sun));
+    let v = cross(sun, u);
+    let ang = r1 * 6.2831853;
+    let rad = sqrt(r2) * angular_radius;
+    return normalize(sun + u * (cos(ang) * rad) + v * (sin(ang) * rad));
+}
+
+/// Texel-snapped symmetric orthographic cascade shadow view (`[-1.8*radius, +1.8*radius]`).
+fn wr_make_ortho_view(center: Vec3, sun: Vec3, radius: Float, res: Float, active: Int) -> WrShadowView {
+    let up0 = if abs(sun.y) > 0.94 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) };
+    let right = normalize(cross(up0, sun));
+    let up = cross(sun, right);
+    let texel = (2.0 * radius) / max(res, 1.0);
+    let rx = floor(dot(center, right) / texel) * texel;
+    let ry = floor(dot(center, up) / texel) * texel;
+    let rz = dot(center, sun);
+    let origin = right * rx + up * ry + sun * rz;
+    return WrShadowView {
+        origin: origin, right: right, up: up, sun: sun,
+        radius: radius, near_z: -radius * 1.8, far_z: radius * 1.8, active: active
+    };
+}
+
+/// Tight hero-locked orthographic shadow view with deep negative sun-axis span (`[-18m, +4m]`) for low golden-hour shadows.
+fn wr_make_hero_view(center: Vec3, sun: Vec3, radius: Float, res: Float, active: Int) -> WrShadowView {
+    let base = wr_make_ortho_view(center, sun, radius, res, active);
+    return WrShadowView { ..base, near_z: -18.0, far_z: 4.0 };
+}
+
+/// 8-tap rotated Vogel-disk PCF lookup over a hero-locked orthographic shadow map (`7.2 mm/texel` at 512x512).
+fn wr_hero_shadow_pcf(hmap: Grid<Surface>, v: WrShadowView, p: Vec3, n: Vec3, is_hero: Bool, px: Vec2, frame: Int) -> Float {
+    if v.active == 0 { return 1.0; }
+    let n_off = if is_hero { 0.028 } else { 0.014 };
+    let d = (p + n * n_off) - v.origin;
+    let nx = dot(d, v.right) / v.radius;
+    let ny = dot(d, v.up) / v.radius;
+    if abs(nx) > 0.98 || abs(ny) > 0.98 { return 1.0; }
+    let sz = size(hmap);
+    if sz.x < 4.0 { return 1.0; }
+    let uv = vec2(nx * 0.5 + 0.5, 0.5 - ny * 0.5) * sz;
+    let bias = if is_hero { 0.042 } else { 0.024 };
+    let z_ref = (v.far_z - dot(d, v.sun) - bias) / max(v.far_z - v.near_z, 1.0);
+    if z_ref <= 0.0 || z_ref >= 1.0 { return 1.0; }
+    let f = float(frame % 64);
+    let rot = fract(sin(dot(px + vec2(f * 1.37, f * 2.13), vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    let rad = if is_hero { 1.15 } else { 1.85 };
+    let occ = loop 8 with sum = 0.0 {
+        let i = float(index()) + 0.5;
+        let r = sqrt(i / 8.0) * rad;
+        let a = i * 2.39996323 + rot;
+        let tap = at(hmap, clamp(uv + vec2(cos(a), sin(a)) * r, vec2(0.5, 0.5), sz - 0.5));
+        sum + (if tap.id >= 0 && tap.depth < z_ref { 0.125 } else { 0.0 })
+    };
+    let edge = 1.0 - smoothstep(0.88, 0.98, max(abs(nx), abs(ny)));
+    return 1.0 - occ * edge;
+}
+
+/// 4-tap PCF beam transmittance over an alpha-cutout cascade shadow map with smooth distance & border fade.
+fn wr_shadow_map_beam(smap: Grid<Surface>, v: WrShadowView, p: Vec3, dist: Float, fade: Vec2, bias: Float, spread: Float, strength: Float) -> Float {
+    if v.active == 0 || strength <= 0.001 || dist > fade.y { return 1.0; }
+    let d = p - v.origin;
+    let nx = dot(d, v.right) / v.radius;
+    let ny = dot(d, v.up) / v.radius;
+    if abs(nx) > 0.98 || abs(ny) > 0.98 { return 1.0; }
+    let sz = size(smap);
+    let uv = vec2(nx * 0.5 + 0.5, 0.5 - ny * 0.5) * sz;
+    let z_ref = (v.far_z - dot(d, v.sun) - bias) / max(v.far_z - v.near_z, 1.0);
+    let step_px = max(1.0, spread * sz.x / max(v.radius * 2.0, 1.0));
+    let occ = loop 4 with sum = 0.0 {
+        let k = index();
+        let ox = if k % 2 == 0 { -0.5 } else { 0.5 };
+        let oy = if k < 2 { -0.5 } else { 0.5 };
+        let tap = at(smap, clamp(uv + vec2(ox, oy) * step_px, vec2(0.5, 0.5), sz - 0.5));
+        sum + (if tap.id >= 0 && tap.depth < z_ref { 0.25 } else { 0.0 })
+    };
+    let edge = 1.0 - smoothstep(0.86, 0.98, max(abs(nx), abs(ny)));
+    let w = (1.0 - smoothstep(fade.x, fade.y, dist)) * edge * strength;
+    return 1.0 - occ * w;
+}
+
+/// Projects `Rows<Vec3>` hero/dynamic mesh vertices into a `WrShadowView` orthographic depth buffer.
+kernel world_render_3a.hero_shadow_project@1 {
+    requires { field.read; field.write; }
+    input verts: Rows<Vec3>;
+    input view: Rows<WrShadowView>;
+    output result: Rows<Corner>;
+    compute {
+        let p = sample(verts);
+        let v = at(view, 0);
+        if v.active == 0 || p.y < -9000.0 {
+            return Corner { clip: vec4(0.0, 0.0, -2.0, -1.0), normal: vec3(0.0, 1.0, 0.0), uv: vec2(0.0, 0.0) };
+        }
+        let d = p - v.origin;
+        let x = dot(d, v.right) / v.radius;
+        let y = dot(d, v.up) / v.radius;
+        let z = (v.far_z - dot(d, v.sun)) / max(v.far_z - v.near_z, 1.0);
+        return Corner { clip: vec4(x, y, z, 1.0), normal: vec3(0.0, 1.0, 0.0), uv: vec2(0.0, 0.0) };
+    }
+}
+
+/// Projects `Rows<Corner>` world/foliage vertices into a `WrShadowView` orthographic cascade buffer (preserving UVs for alpha cutout).
+kernel world_render_3a.shadow_project@1 {
+    requires { field.read; field.write; }
+    input verts: Rows<Corner>;
+    input view: Rows<WrShadowView>;
+    output result: Rows<Corner>;
+    compute {
+        let c = sample(verts);
+        let v = at(view, 0);
+        if v.active == 0 || c.clip.w == 0.0 {
+            return Corner { clip: vec4(0.0, 0.0, -2.0, -1.0), normal: vec3(0.0, 1.0, 0.0), uv: vec2(0.0, 0.0) };
+        }
+        let d = c.clip.xyz - v.origin;
+        let x = dot(d, v.right) / v.radius;
+        let y = dot(d, v.up) / v.radius;
+        let z = (v.far_z - dot(d, v.sun)) / max(v.far_z - v.near_z, 1.0);
+        return Corner { clip: vec4(x, y, z, 1.0), normal: c.normal, uv: c.uv };
+    }
+}
+
+/// Pure CPU/JIT RT mesh & identity instance descriptor (zero GPU inputs -> zero mid-frame readback!).
+kernel world_render_3a.rt_mesh_desc@1 {
+    requires { field.write; }
+    param v_count: Int = 1;
+    param t_count: Int = 1;
+    param active: Int = 1;
+    output meshes: Rows<TraceMesh>;
+    output instances: Rows<TraceInstance>;
+    compute {
+        let vc = if active != 0 { v_count } else { 1 };
+        let tc = if active != 0 { t_count } else { 1 };
+        return {
+            meshes: TraceMesh { vertex_offset: 0, vertex_count: vc, triangle_offset: 0, triangle_count: tc },
+            instances: TraceInstance {
+                row0: vec4(1.0, 0.0, 0.0, 0.0),
+                row1: vec4(0.0, 1.0, 0.0, 0.0),
+                row2: vec4(0.0, 0.0, 1.0, 0.0),
+                mesh: 0, custom: 0, mask: if active != 0 { 1 } else { 0 }
+            }
+        };
+    }
+}

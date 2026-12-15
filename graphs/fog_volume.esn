@@ -1,0 +1,28 @@
+//! Unified 3D Frustum Froxel Volumetric Fog Integrator (`world_render_3A@1`, composing `froxel_fog.entpkg`).
+//! Outputs `result` (`Volume<Vec4 as f16>`) ready for `ff_sample_fog(...)` and `state` (`Rows<FroxelState>`).
+use "geometry.entpkg";
+use "froxel_fog.entpkg";
+
+input media: Volume<Vec4 as f16>;
+input lens: Rows<Lens>;
+input cut_id: Rows<Int>;
+
+param near: Float = 0.45;
+param far: Float = 1600.0;
+param density_scale: Float = 100.0;
+param alpha_still: Float = 0.11;
+param alpha_move: Float = 0.34;
+
+node fog: graph "froxel_fog.entpkg/graphs/integrate.esn" {
+    media <- media;
+    lens <- lens;
+    cut_id <- cut_id;
+    near = near;
+    far = far;
+    density_scale = density_scale;
+    alpha_still = alpha_still;
+    alpha_move = alpha_move;
+}
+
+output result <- fog.result;
+output state <- fog.state;

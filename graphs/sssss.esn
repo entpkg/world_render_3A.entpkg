@@ -1,0 +1,24 @@
+//! Unified 2-Pass Jimenez Separable Skin Subsurface Scattering (`world_render_3A@1`, composing `rt_cinema.entpkg`).
+use "geometry.entpkg";
+use "rt_cinema.entpkg";
+
+input hdr: Grid<Vec4 as f16>;
+input aux: Grid<Vec4 as f16>;
+input lens: Rows<Lens>;
+
+param sss_width_mm: Float = 5.5;
+param strength: Float = 0.60;
+param max_px: Float = 6.0;
+param depth_sigma: Float = 0.018;
+
+node sss: graph "rt_cinema.entpkg/graphs/sssss.esn" {
+    hdr <- hdr;
+    aux <- aux;
+    lens <- lens;
+    sss_width_mm = sss_width_mm;
+    strength = strength;
+    max_px = max_px;
+    depth_sigma = depth_sigma;
+}
+
+output result <- sss.result;

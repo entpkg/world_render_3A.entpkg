@@ -1,0 +1,79 @@
+//! Full-stack verification scene importing ONLY `world_render_3A.entpkg`:
+//! exercises `atmosphere.esn`, `fog_volume.esn`, `gi_bounce.esn`, `ssgi.esn`, `cinema_finish.esn`
+//! (SSSSS + Dynamic TAA + 36-tap Bokeh DOF + Bloom + RCAS + BlackSpace Filmic Grade), PBR & Snell/SSR water!
+use "world_render_3A.entpkg";
+use "core_laws.ent";
+
+param hour: Float = 15.15;
+
+node setup: wr3a_test.setup@1 { hour = hour; domain = 2; }
+node taa0: rt_cinema.taa_start@1 { taa_on = 1; domain = 1; }
+node taa_st: rt_cinema.taa_step@1 {
+    previous <~ taa_st.result from taa0.result;
+    cut_id <- setup.cut_id;
+    domain = 1;
+}
+
+node geo: wr3a_test.floor_geo@1 { domain = 4; }
+node rt_d: world_render_3a.rt_mesh_desc@1 { v_count = 4; t_count = 4; active = 1; domain = 1; }
+node empty_surf: wr3a_test.empty_surface@1 { dims <- setup.dims; domain = vec2(value(dims, 0), value(dims, 1)); }
+node empty_hdr: wr3a_test.empty_hdr@1 { dims <- setup.dims; domain = vec2(value(dims, 0), value(dims, 1)); }
+node floor_map: wr3a_test.empty_hdr@1 { dims <- setup.dims; domain = vec2(8, 8); }
+node fog_raw: wr3a_test.fog_media@1 { sky <- setup.sky; domain = vec3(32, 18, 16); }
+
+node atmo: graph "world_render_3A.entpkg/graphs/atmosphere.esn" {
+    lens <- setup.lens;
+    sky <- setup.sky;
+    dims <- setup.dims;
+}
+
+node fog: graph "world_render_3A.entpkg/graphs/fog_volume.esn" {
+    media <- fog_raw.result;
+    lens <- setup.lens;
+    cut_id <- setup.cut_id;
+}
+
+node bounce: graph "world_render_3A.entpkg/graphs/gi_bounce.esn" {
+    lens <- setup.lens;
+    sky <- setup.sky;
+    floor_map <- floor_map.result;
+    world_verts <- geo.verts;
+    world_tris <- geo.tris;
+    world_meshes <- rt_d.meshes;
+    world_instances <- rt_d.instances;
+}
+
+node ssgi: graph "world_render_3A.entpkg/graphs/ssgi.esn" {
+    surface <- empty_surf.result;
+    prev_hdr <~ hdr.result from empty_hdr.result;
+    lens <- setup.lens;
+    taa_state <- taa_st.result;
+}
+
+node hdr: wr3a_test.render_hdr@1 {
+    dims <- setup.dims;
+    lens <- setup.lens;
+    sky <- setup.sky;
+    bounce <- bounce.result;
+    ssgi <- ssgi.result;
+    fog_vol <- fog.result;
+    clouds <- atmo.clouds;
+    columns <- atmo.columns;
+    merged <- empty_surf.result;
+    hero_hdr <- empty_hdr.result;
+    domain = vec2(value(dims, 0), value(dims, 1));
+}
+
+node finish: graph "world_render_3A.entpkg/graphs/cinema_finish.esn" {
+    hdr <- hdr.result;
+    aux_sss <- empty_hdr.result;
+    motion <- empty_hdr.result;
+    lens <- setup.lens;
+    prev_lens <- setup.lens;
+    temporal <- taa_st.result;
+    sky <- setup.sky;
+    focus <- setup.focus;
+}
+
+output picture <- finish.result;
+output rt_bounce <- bounce.result;

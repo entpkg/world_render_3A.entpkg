@@ -1,0 +1,143 @@
+// Full-stack standalone test exercising all 6 modules and unified subgraphs of `world_render_3A.entpkg`
+// (`atmosphere.esn`, `fog_volume.esn`, `gi_bounce.esn`, `ssgi.esn`, `cinema_finish.esn`, PBR, and Snell/SSR water!).
+use "geometry.entpkg";
+use "raster.entpkg";
+use "froxel_fog.entpkg";
+use "rt_cinema.entpkg";
+use "world_render_3A.entpkg";
+
+kernel wr3a_test.setup@1 {
+    requires { field.write; input.read; }
+    param hour: Float = 15.15;
+    output lens: Rows<Lens>;
+    output sky: Rows<WrSkyState>;
+    output focus: Rows<WrFocus>;
+    output dims: Rows<Int>;
+    output cut_id: Rows<Int>;
+    compute {
+        let w = max(int(window().x), 1);
+        let h = max(int(window().y), 1);
+        let eye = vec3(0.0, 2.2, -5.0);
+        let ahead = normalize(vec3(0.0, -0.2, 1.0));
+        let right = normalize(cross(vec3(0.0, 1.0, 0.0), ahead));
+        let up = cross(ahead, right);
+        let l = Lens { eye: eye, ahead: ahead, right: right, up: up, focal: 1.05 };
+        let s = wr_eval_sky(WrSkyClock { hour: hour, cover: 0.45, fog: 0.05, travel: 2.0 }, -0.32, 1.005);
+        return {
+            lens: l,
+            sky: s,
+            focus: WrFocus { focus_dist: 5.5, aperture_push: 0.4 },
+            dims: if element() == 0 { w } else { h },
+            cut_id: 0
+        };
+    }
+}
+
+kernel wr3a_test.floor_geo@1 {
+    requires { field.write; }
+    output verts: Rows<Vec3>;
+    output tris: Rows<TraceTriangle>;
+    compute {
+        let i = element();
+        let v = if i == 0 { vec3(-60.0, 0.0, -60.0) }
+            else if i == 1 { vec3(60.0, 0.0, -60.0) }
+            else if i == 2 { vec3(60.0, 0.0, 60.0) }
+            else { vec3(-60.0, 0.0, 60.0) };
+        let f = if i == 0 { TraceTriangle { a: 0, b: 1, c: 2 } } else { TraceTriangle { a: 0, b: 2, c: 3 } };
+        return { verts: v, tris: f };
+    }
+}
+
+kernel wr3a_test.empty_surface@1 {
+    requires { field.read; field.write; }
+    input dims: Rows<Int>;
+    output result: Grid<Surface>;
+    compute {
+        let _w = at(dims, 0);
+        return Surface { depth: 1.0, normal: vec3(0.0, 1.0, 0.0), uv: vec2(0.0, 0.0), id: -1 };
+    }
+}
+
+kernel wr3a_test.empty_hdr@1 {
+    requires { field.read; field.write; }
+    input dims: Rows<Int>;
+    output result: Grid<Vec4 as f16>;
+    compute {
+        let _w = at(dims, 0);
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+}
+
+kernel wr3a_test.fog_media@1 {
+    requires { field.read; field.write; }
+    input sky: Rows<WrSkyState>;
+    output result: Volume<Vec4 as f16>;
+    compute {
+        let env = at(sky, 0);
+        let sigma = 0.00055 * 100.0;
+        return vec4(env.fog_color * (0.65 * sigma), sigma);
+    }
+}
+
+kernel wr3a_test.render_hdr@1 {
+    requires { field.read; field.write; }
+    input dims: Rows<Int>;
+    input lens: Rows<Lens>;
+    input sky: Rows<WrSkyState>;
+    input bounce: Rows<Vec3>;
+    input ssgi: Grid<Vec4 as f16>;
+    input fog_vol: Volume<Vec4 as f16>;
+    input clouds: Grid<Vec4 as f16>;
+    input columns: Grid<Float>;
+    input merged: Grid<Surface>;
+    input hero_hdr: Grid<Vec4 as f16>;
+    output result: Grid<Vec4 as f16>;
+    compute {
+        let _w = at(dims, 0);
+        let q = coord();
+        let ext = domain();
+        let uv = (q + 0.5) / ext;
+        let l = at(lens, 0);
+        let env0 = at(sky, 0);
+        let env = WrSkyState { ..env0, ground: at(bounce, 0) };
+        let dir = ray(l, q, ext);
+        let v = -dir;
+        if dir.y >= 0.0 {
+            let sky_c = wr_eval_clear_sky(env, dir);
+            let cl = at_linear(clouds, uv * size(clouds));
+            let fog = ff_sample_fog(fog_vol, uv, 14.0, 0.45, 1600.0);
+            return vec4(ff_sanitize_rgb(ff_apply_fog(sky_c * cl.w + cl.xyz, fog, true, dir.y)), 4096.0);
+        }
+        let dist = min((-l.eye.y) / min(dir.y, -0.001), 500.0);
+        let wp = l.eye + dir * dist;
+        let n = vec3(0.0, 1.0, 0.0);
+        let c_vis = wr_sample_cloud_beam(columns, l, wp, env, 18.0);
+        let ssgi_irr = max(at_linear(ssgi, uv * size(ssgi)).xyz, vec3(0.0, 0.0, 0.0)) * 0.24;
+        let lp = wr_no_light();
+        let zero = vec3(0.0, 0.0, 0.0);
+        let col = if wp.x < -0.5 {
+            let depth_w = clamp(0.15 + (-wp.x - 0.5) * 0.25, 0.05, 3.0);
+            let bed_path = depth_w / max(0.2, -wr_snell_dir(dir, n).y);
+            wr_shade_water(
+                wp, dir, dist, bed_path, depth_w,
+                vec3(0.14, 0.12, 0.10), 0.45, n, 0.9,
+                c_vis, zero, ssgi_irr, env, lp, 1.2, 1.0,
+                vec2(-1.5, 1.0), -0.35, 0.5,
+                l, vec2(0.0, 0.0), ext, merged, hero_hdr, hero_hdr, hero_hdr, l,
+                0.18, 4096.0, 1000, 1000000
+            )
+        } else if wp.x < 1.2 {
+            let g = wr_world_direct(vec3(0.18, 0.15, 0.11), 0.72, 0.2, n, v, env.sun, env.direct * c_vis)
+                + wr_env_ibl(env, vec3(0.18, 0.15, 0.11), 0.72, 0.0, 0.0, 0.0, n, v, 0.9, zero, ssgi_irr);
+            let h = wr_direct_light(vec3(0.45, 0.30, 0.22), 0.42, 0.0, 0.15, 0.2, 0.6, n, v, env.sun, env.direct * c_vis);
+            let hr = wr_hair_shade(env, vec3(0.04, 0.03, 0.03), vec3(0.12, 0.08, 0.06), vec3(0.8, 0.85, 0.95), 0.35, vec3(0.0, 0.0, 1.0), n, v, c_vis, 0.9, zero, lp, wp);
+            mix(g, (h + hr) * 0.5, 0.25)
+        } else {
+            let gr = wr_grass_shade(env, vec3(0.10, 0.18, 0.04), n, v, c_vis, 0.9, 0.4, zero, ssgi_irr, lp, wp);
+            let fl = wr_foliage_shade(env, vec3(0.08, 0.16, 0.04), 0.65, n, v, c_vis, 0.85, 0.5, zero, ssgi_irr, lp, wp);
+            mix(gr, fl, smoothstep(2.0, 8.0, wp.x))
+        };
+        let fog = ff_sample_fog(fog_vol, uv, dist, 0.45, 1600.0);
+        return vec4(ff_sanitize_rgb(ff_apply_fog(col, fog, false, dir.y)), dist);
+    }
+}

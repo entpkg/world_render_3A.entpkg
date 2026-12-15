@@ -1,0 +1,183 @@
+// AAA Cinema Finishing & Color Science (`world_render_3A@1`):
+//   - 36-tap foreground-safe golden-angle optical disc Bokeh DOF (`world_render_3A.dof_blur@1`)
+//   - BlackSpace / Crimson-Desert luma-preserving filmic color science + scotopic nocturnal Purkinje shift (`wr_tonemap_blackspace`)
+//   - Anti-ringing RCAS + Wide Bloom + Vignette + Filmic Grade + sRGB + Dither (`world_render_3A.filmic_grade@1`)
+use "sky.ent";
+use "image.entpkg";
+use "random.entpkg";
+use "rt_cinema.entpkg";
+
+/// Focus-plane metadata shared by `world_render_3A.dof_blur@1` and `world_render_3A.filmic_grade@1`.
+struct WrFocus {
+    focus_dist: Float;
+    aperture_push: Float;
+}
+
+fn wr_signed_coc_px(depth: Float, focus: Float, push: Float, ext_y: Float) -> Float {
+    if push < 0.0 { return 0.0; }
+    let aperture = mix(0.014, 0.078, smoothstep(0.25, 2.8, push));
+    let safe_d = max(depth, 0.20);
+    let safe_f = max(focus, 0.40);
+    let raw = ((safe_d - safe_f) / safe_d) * aperture * (ext_y * 0.14);
+    let deadzone = mix(0.95, 0.22, smoothstep(0.25, 2.5, push));
+    let mag = max(0.0, abs(raw) - deadzone);
+    return sign(raw) * min(mag, mix(4.2, 16.0, smoothstep(0.25, 2.8, push)));
+}
+
+/// Scotopic nocturnal Purkinje shift + BlackSpace/Crimson-Desert luma-preserving filmic tone curve.
+fn wr_tonemap_blackspace(raw_hdr: Vec3, exposure: Float, night: Float) -> Vec3 {
+    let night_hdr = if night > 0.005 {
+        let y0 = max(0.0, luminance(raw_hdr));
+        let n_comp = mix(1.0, 1.32, night);
+        let gain = 1.0 + (n_comp - 1.0) / (1.0 + n_comp * y0 * 4.0);
+        let dim = night * (1.0 - smoothstep(0.02, 0.20, y0 * gain));
+        let cool = mix(raw_hdr, vec3(y0, y0, y0), dim * 0.30);
+        cool * gain * mix(vec3(1.0, 1.0, 1.0), vec3(0.80, 0.92, 1.12), dim)
+    } else { raw_hdr };
+    let exposed = night_hdr * exposure;
+    let lum = max(luminance(exposed), 0.00001);
+    let film = mix(aces(exposed * 0.87), exposed * (aces(vec3(lum, lum, lum) * 0.87).x / lum), 0.30);
+    let chroma = luminance(film);
+    let tint = mix(vec3(0.915, 0.985, 1.065), vec3(1.05, 1.01, 0.938), smoothstep(0.0, 0.82, chroma));
+    let sat = saturate(mix(vec3(chroma, chroma, chroma), film, 1.10) * tint);
+    return pow(sat, vec3(1.06, 1.06, 1.06));
+}
+
+/// 36-tap foreground-safe golden-angle optical disc Bokeh DOF operating in linear HDR (1-cycle early-out on in-focus pixels!).
+kernel world_render_3a.dof_blur@1 {
+    requires { field.read; field.write; }
+    input hdr: Image;
+    input focus: Rows<WrFocus>;
+    param dof_on: Int = 1;
+    param far: Float = 4096.0;
+    output result: Image;
+    compute {
+        let q = coord();
+        let ext = size(hdr);
+        let c0 = rt_clean_hdr4(at(hdr, q), far);
+        if dof_on == 0 { return c0; }
+        let f = at(focus, 0);
+        let coc0 = wr_signed_coc_px(c0.w, f.focus_dist, f.aperture_push, ext.y);
+        let rad = abs(coc0);
+        if rad < 0.35 { return c0; }
+
+        let last = max(ext - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let rot = interleaved_noise(q) * 6.2831853;
+        let acc = loop 36 with sum = vec4(c0.xyz * 0.5, 0.5) {
+            let i = float(index()) + 0.5;
+            let r = sqrt(i / 36.0) * rad;
+            let a = i * 2.39996323 + rot;
+            let pq = clamp(q + vec2(cos(a), sin(a)) * r, vec2(0.0, 0.0), last);
+            let tap = rt_clean_hdr4(at(hdr, pq), far);
+            let tap_coc = wr_signed_coc_px(tap.w, f.focus_dist, f.aperture_push, ext.y);
+            let behind = tap.w >= c0.w - 0.12;
+            let w_fg = if behind { smoothstep(0.25, 1.6, abs(tap_coc)) } else { smoothstep(0.25, 1.8, -tap_coc) };
+            let w_ring = 0.72 + 0.28 * (r / max(rad, 0.001));
+            let luma = rt_post_luma(tap.xyz);
+            let w_bokeh = (1.0 + 0.22 * smoothstep(1.2, 4.5, luma)) * w_fg * w_ring;
+            sum + vec4(tap.xyz * w_bokeh, w_bokeh)
+        };
+        return vec4(acc.xyz / max(acc.w, 0.0001), c0.w);
+    }
+}
+
+/// Unified Cinema Grade: Anti-Ringing RCAS + Wide Bloom + Vignette + BlackSpace/Crimson-Desert Filmic Grade + sRGB + Dither.
+kernel world_render_3a.filmic_grade@1 {
+    requires { field.read; field.write; }
+    input dof_hdr: Image;
+    input bloom: Image;
+    input sky: Rows<WrSkyState>;
+    input focus: Rows<WrFocus>;
+    param bloom_amount: Float = 0.13;
+    param sharpen: Float = 0.34;
+    param encode_srgb: Int = 1;
+    param grain: Float = 0.0045;
+    param far: Float = 4096.0;
+    output result: Image;
+    compute {
+        let q = coord();
+        let ext = size(dof_hdr);
+        let uv = (q + 0.5) / ext;
+        let ndc = uv * 2.0 - 1.0;
+
+        let c_dof = rt_clean_hdr4(at(dof_hdr, q), far);
+        let depth = c_dof.w;
+        let f = at(focus, 0);
+        let coc = abs(wr_signed_coc_px(depth, f.focus_dist, f.aperture_push, ext.y));
+        let in_focus = 1.0 - smoothstep(0.25, 1.8, coc);
+        let far_soft = 1.0 - smoothstep(45.0, 140.0, depth) * 0.72;
+
+        let crisp = rt_rcas_hdr(dof_hdr, q, ext, c_dof.xyz, sharpen * in_focus * far_soft, far);
+        let b_col = rt_clean_hdr4(at_linear(bloom, uv * size(bloom)), far).xyz;
+        let env = at(sky, 0);
+        let vig_amt = mix(0.06, 0.11, smoothstep(0.5, 2.8, f.aperture_push));
+        let vig = clamp(1.0 - dot(ndc, ndc) * vig_amt, 0.52, 1.0);
+        let raw_hdr = max(vec3(0.0, 0.0, 0.0), (crisp + b_col * bloom_amount) * vig);
+        let graded = wr_tonemap_blackspace(raw_hdr, env.exposure, env.night);
+        let display = if encode_srgb != 0 { linear_to_srgb(graded) } else { graded };
+        let g = (interleaved_noise(q) - 0.5) * grain;
+        return vec4(saturate(display + g), 1.0);
+    }
+}
+
+fn wr_rcas_f16(hdr: Grid<Vec4 as f16>, q: Vec2, ext: Vec2, center: Vec3, amount: Float, far: Float) -> Vec3 {
+    if amount <= 0.001 { return center; }
+    let last = max(ext - vec2(1.0, 1.0), vec2(0.0, 0.0));
+    let n = rt_clean_hdr4(at(hdr, clamp(q + vec2(0.0, -1.0), vec2(0.0, 0.0), last)), far).xyz;
+    let s = rt_clean_hdr4(at(hdr, clamp(q + vec2(0.0, 1.0), vec2(0.0, 0.0), last)), far).xyz;
+    let e = rt_clean_hdr4(at(hdr, clamp(q + vec2(1.0, 0.0), vec2(0.0, 0.0), last)), far).xyz;
+    let w = rt_clean_hdr4(at(hdr, clamp(q + vec2(-1.0, 0.0), vec2(0.0, 0.0), last)), far).xyz;
+    let mn = min(center, min(min(n, s), min(e, w)));
+    let mx = max(center, max(max(n, s), max(e, w)));
+    let amp = sqrt(clamp(min(mn, vec3(2.0, 2.0, 2.0) - mx) / max(mx, vec3(0.001, 0.001, 0.001)), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)));
+    let wt = -amount * 0.24 * amp;
+    let denom = max(vec3(1.0, 1.0, 1.0) + 4.0 * wt, vec3(0.25, 0.25, 0.25));
+    return clamp((center + (n + s + e + w) * wt) / denom, mn, mx);
+}
+
+/// Single-Pass Fused TSR Filmic Finish (`f16` TSR HDR + capped low-res DOF/Bloom -> compact 4-byte `unorm8` display output!):
+/// Preserves exact `world_render_3A` BlackSpace/Crimson-Desert color science at 4x lower display bandwidth!
+kernel world_render_3a.cinema_finish_sr@1 {
+    requires { field.read; field.write; }
+    input hdr: Grid<Vec4 as f16>;
+    input soft_dof: Image;
+    input bloom: Image;
+    input sky: Rows<WrSkyState>;
+    input focus: Rows<WrFocus>;
+    param bloom_amount: Float = 0.10;
+    param sharpen: Float = 0.36;
+    param encode_srgb: Int = 1;
+    param grain: Float = 0.0028;
+    param far: Float = 4096.0;
+    output result: Grid<Vec4 as unorm8>;
+    compute {
+        let q = coord();
+        let ext = size(hdr);
+        let uv = (q + 0.5) / ext;
+        let ndc = uv * 2.0 - 1.0;
+
+        let c0 = rt_clean_hdr4(at(hdr, q), far);
+        let depth = c0.w;
+        let f = at(focus, 0);
+        let coc = abs(wr_signed_coc_px(depth, f.focus_dist, f.aperture_push, ext.y));
+        let dof_mix = smoothstep(0.35, 3.8, coc);
+        let in_focus = 1.0 - smoothstep(0.25, 1.8, coc);
+        let far_soft = 1.0 - smoothstep(45.0, 140.0, depth) * 0.72;
+
+        let base_rgb = if dof_mix > 0.005 {
+            let sd = rt_clean_hdr4(at_linear(soft_dof, uv * size(soft_dof)), far).xyz;
+            mix(c0.xyz, sd, dof_mix * 0.88)
+        } else {
+            wr_rcas_f16(hdr, q, ext, c0.xyz, sharpen * in_focus * far_soft, far)
+        };
+        let b_col = rt_clean_hdr4(at_linear(bloom, uv * size(bloom)), far).xyz;
+        let env = at(sky, 0);
+        let vig_amt = mix(0.06, 0.11, smoothstep(0.5, 2.8, f.aperture_push));
+        let vig = clamp(1.0 - dot(ndc, ndc) * vig_amt, 0.52, 1.0);
+        let raw_hdr = max(vec3(0.0, 0.0, 0.0), (base_rgb + b_col * bloom_amount) * vig);
+        let graded = wr_tonemap_blackspace(raw_hdr, env.exposure, env.night);
+        let display = if encode_srgb != 0 { linear_to_srgb(graded) } else { graded };
+        let g = (interleaved_noise(q) - 0.5) * grain;
+        return vec4(saturate(display + g), 1.0);
+    }
+}

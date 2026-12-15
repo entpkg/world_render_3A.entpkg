@@ -1,0 +1,33 @@
+//! Quarter-Res Volumetric Cumulus Clouds (`<= 384x216`, live-resize safe!)
+//! + 128x128 World-Space Cloud Shadow Transmittance Columns (`world_render_3A@1`).
+use "geometry.entpkg";
+use "../kernels/";
+
+input lens: Rows<Lens>;
+input sky: Rows<WrSkyState>;
+input dims: Rows<Int>;
+
+param base_y: Float = 495.0;
+param thick_y: Float = 218.0;
+param pitch: Float = 18.0;
+
+node clouds: world_render_3a.clouds@1 {
+    lens <- lens;
+    sky <- sky;
+    dims <- dims;
+    base_y = base_y;
+    thick_y = thick_y;
+    domain = vec2(min(max(floor(value(dims, 0) / 4), 1), 384), min(max(floor(value(dims, 1) / 4), 1), 216));
+}
+
+node columns: world_render_3a.cloud_columns@1 {
+    lens <- lens;
+    sky <- sky;
+    base_y = base_y;
+    thick_y = thick_y;
+    pitch = pitch;
+    domain = vec2(128, 128);
+}
+
+output clouds <- clouds.result;
+output columns <- columns.result;

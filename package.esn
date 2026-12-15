@@ -1,0 +1,25 @@
+//! `world_render_3A@1` — Unified Flagship 3A Photoreal Rendering Package for Entelechy.
+//! One single import delivers the complete UE5 / BlackSpace-class photoreal pipeline:
+//!   - 24h Alpine Solar/Lunar Atmosphere, Rayleigh/Mie Sky, Stars & Quarter-Res 3D Cumulus Clouds (`kernels/sky.ent`, `graphs/atmosphere.esn`)
+//!   - 3D Frustum Froxel Volumetric Fog Integration (`graphs/fog_volume.esn`, composing `froxel_fog.entpkg`)
+//!   - Unified Energy-Conserving Linear PBR BRDF Core: Terrain/Wet Rock, Skin Wrap-SSS, Velvet Sheen,
+//!     Pinpoint Cornea/Wet Clearcoat, Dual-Scatter Foliage, Meadow Grass, Silky Marschner/Kajiya-Kay Hair & Point Lights (`kernels/pbr.ent`)
+//!   - Hybrid Hardware RT + Virtual-Cascade Shadow & Far-Plane-Safe Depth Primitives (`kernels/shadows.ent`)
+//!   - 48-Ray Hardware RT Global Ground Bounce Probe reusing cached static world BLAS (`kernels/rt_probe.ent`, `graphs/gi_bounce.esn`)
+//!   - Quarter-Res Dynamic Multi-Bounce SSGI & 2-Pass Jimenez Skin SSSSS (`graphs/ssgi.esn`, `graphs/sssss.esn`, composing `rt_cinema.entpkg`)
+//!   - Physical Optical River & Lake Water Engine: Capillary + Wading Ripples, Exact 3D Snell Refraction,
+//!     14-Step Submerged Actor Ray-March, Caustics, Beer-Lambert & 16-Step Near-Waterline SSR (`kernels/water.ent`)
+//!   - Full One-Node Cinema Finish & TSR-Ready Fused Finish: SSSSS -> Dynamic-Motion Halton TAA / TSR
+//!     -> Bokeh DOF -> Wide Bloom -> Anti-Ringing RCAS -> BlackSpace/Crimson-Desert Filmic Grade (`kernels/post.ent`, `graphs/cinema_finish.esn`)
+//!
+//! Orthogonal to stylized/non-photoreal look packages while leaving `rt_cinema.entpkg`
+//! and `froxel_fog.entpkg` untouched for lightweight or custom scenes.
+package world_render_3A@1 { language = 2; ir = 1; }
+
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "image.entpkg";
+use "rt_cinema.entpkg";
+use "froxel_fog.entpkg";
+use "kernels/";

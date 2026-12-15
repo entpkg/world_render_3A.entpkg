@@ -1,0 +1,35 @@
+//! Unified Quarter-Res Dynamic Multi-Bounce SSGI (`world_render_3A@1`, composing `rt_cinema.entpkg`).
+use "geometry.entpkg";
+use "raster.entpkg";
+use "rt_cinema.entpkg";
+
+input surface: Grid<Surface>;
+input prev_hdr: Grid<Vec4 as f16>;
+input lens: Rows<Lens>;
+input taa_state: Rows<RtTaaState>;
+
+param near: Float = 0.18;
+param far: Float = 4096.0;
+param gi_gain: Float = 1.95;
+param gi_rad_near: Float = 2.8;
+param gi_rad_far: Float = 16.0;
+param fade_start: Float = 48.0;
+param fade_end: Float = 128.0;
+param firefly_cap: Float = 3.2;
+
+node gi: graph "rt_cinema.entpkg/graphs/ssgi.esn" {
+    surface <- surface;
+    prev_hdr <- prev_hdr;
+    lens <- lens;
+    taa_state <- taa_state;
+    near = near;
+    far = far;
+    gi_gain = gi_gain;
+    gi_rad_near = gi_rad_near;
+    gi_rad_far = gi_rad_far;
+    fade_start = fade_start;
+    fade_end = fade_end;
+    firefly_cap = firefly_cap;
+}
+
+output result <- gi.result;
